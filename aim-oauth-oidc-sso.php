@@ -2,8 +2,8 @@
 declare(strict_types=1);
 /**
  * Plugin Name:       AIM OAuth 2.0 PKCE & OIDC SSO
- * Description:       OAuth 2.0 PKCE, OIDC SSO with flexible auth methods, 6-character random backdoor key, JWKS verification, Auto-Discovery, Tabbed Admin, Attribute Mapping, WooCommerce, and REST API Protection.
- * Version:           10.0.1
+ * Description:       OAuth 2.0 PKCE, OIDC SSO with dual-mode Profile Context, flexible auth methods, 6-character random backdoor key, RS256 JWKS verification, Auto-Discovery, Tabbed Admin, Attribute Mapping, WooCommerce, and REST API Protection.
+ * Version:           11.0.0
  * Author:            Advanced Ideas & Mechanics
  * Author URI:        https://advanced.im/products
  * License:           GPL v3 or later
@@ -22,6 +22,11 @@ class AIM_OAuth_OIDC_SSO {
     private $group_attributes = 'aim_oauth_group_attributes';
     private $group_woo        = 'aim_oauth_group_woo';
     private $group_rest       = 'aim_oauth_group_rest';
+    private $group_profile    = 'aim_oauth_group_profile';
+
+    private static $rest_profile_context = null;
+    private static $rest_profile_token   = null;
+    private static $rest_profile_error   = null;
 
     public function __construct() {
         // Init Session for PKCE & state storage
@@ -49,11 +54,18 @@ class AIM_OAuth_OIDC_SSO {
         add_action( 'woocommerce_login_form_end', array( $this, 'render_woocommerce_sso_button' ) );
         add_action( 'woocommerce_before_customer_login_form', array( $this, 'render_woocommerce_sso_button' ) );
 
-        // Handle OAuth Callback
+        // Handle OAuth Callback & Profile Context Callbacks
         add_action( 'init', array( $this, 'handle_oauth_callback' ) );
+        add_action( 'init', array( $this, 'handle_profile_callback' ) );
+        add_action( 'init', array( $this, 'handle_switch_profile' ) );
 
-        // Handle Logout
-        add_action( 'wp_logout', array( $this, 'handle_logout' ) );
+        // Avatar Resolution & Profile Switcher UI
+        add_filter( 'pre_get_avatar_data', array( $this, 'filter_avatar_data' ), 10, 2 );
+        add_action( 'admin_bar_menu', array( $this, 'add_admin_bar_profile_switcher' ), 100 );
+        add_shortcode( 'aim_switch_profile', array( $this, 'render_switch_profile_shortcode' ) );
+
+        // Handle Logout (late priority so other wp_logout hooks run before redirect)
+        add_action( 'wp_logout', array( $this, 'handle_logout' ), 999, 1 );
 
         // REST API Protection Hooks
         add_filter( 'determine_current_user', array( $this, 'authenticate_rest_bearer_token' ), 20 );
@@ -72,6 +84,49 @@ class AIM_OAuth_OIDC_SSO {
 
     public static function generate_6char_random_key() {
         return wp_generate_password( 6, false, false );
+    }
+
+    public static function get_profile_api_url(): string {
+        if ( defined( 'AIM_PROFILE_API_URL' ) && ! empty( AIM_PROFILE_API_URL ) ) {
+            return untrailingslashit( esc_url_raw( (string) AIM_PROFILE_API_URL ) );
+        }
+
+        $env_url = getenv( 'AIM_PROFILE_API_URL' );
+        if ( is_string( $env_url ) && '' !== trim( $env_url ) ) {
+            return untrailingslashit( esc_url_raw( trim( $env_url ) ) );
+        }
+
+        return untrailingslashit( esc_url_raw( (string) get_option( 'aim_profile_api_url', '' ) ) );
+    }
+
+    public static function get_profile_hub_url(): string {
+        if ( defined( 'AIM_PROFILE_HUB_URL' ) && ! empty( AIM_PROFILE_HUB_URL ) ) {
+            return untrailingslashit( esc_url_raw( (string) AIM_PROFILE_HUB_URL ) );
+        }
+
+        $env_url = getenv( 'AIM_PROFILE_HUB_URL' );
+        if ( is_string( $env_url ) && '' !== trim( $env_url ) ) {
+            return untrailingslashit( esc_url_raw( trim( $env_url ) ) );
+        }
+
+        return untrailingslashit( esc_url_raw( (string) get_option( 'aim_profile_hub_url', '' ) ) );
+    }
+
+    public static function get_rest_profile_context(): ?array {
+        return self::$rest_profile_context;
+    }
+
+    public function sanitize_profile_mode( $value ): string {
+        $allowed = array( 'auto', 'userinfo_only', 'profile_app' );
+        $value   = is_string( $value ) ? sanitize_key( $value ) : 'auto';
+        return in_array( $value, $allowed, true ) ? $value : 'auto';
+    }
+
+    public function sanitize_base_url( $value ): string {
+        if ( ! is_string( $value ) || '' === trim( $value ) ) {
+            return '';
+        }
+        return untrailingslashit( esc_url_raw( trim( $value ) ) );
     }
 
     /* ==========================================================================
@@ -101,9 +156,14 @@ class AIM_OAuth_OIDC_SSO {
             'aim_oauth_attr_username',
             'aim_oauth_attr_first_name',
             'aim_oauth_attr_last_name',
+            'aim_oauth_attr_display_name',
+            'aim_oauth_attr_avatar',
             'aim_oauth_default_role',
             'aim_oauth_woo_redirect_account',
             'aim_oauth_rest_protection_mode',
+            'aim_profile_mode',
+            'aim_profile_api_url',
+            'aim_profile_hub_url',
         );
 
         foreach ( $options as $option ) {
@@ -111,7 +171,15 @@ class AIM_OAuth_OIDC_SSO {
         }
 
         global $wpdb;
-        $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_aim_oauth_jwks_%' OR option_name LIKE '_transient_timeout_aim_oauth_jwks_%'" );
+        $wpdb->query(
+            $wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
+                $wpdb->esc_like( '_transient_aim_oauth_jwks_' ) . '%',
+                $wpdb->esc_like( '_transient_timeout_aim_oauth_jwks_' ) . '%',
+                $wpdb->esc_like( '_transient_aim_profile_handoff_' ) . '%',
+                $wpdb->esc_like( '_transient_timeout_aim_profile_handoff_' ) . '%'
+            )
+        );
     }
 
     /* ==========================================================================
@@ -135,15 +203,26 @@ class AIM_OAuth_OIDC_SSO {
         return $this->base64url_encode( $hash );
     }
 
+    private function asn1_integer( string $bytes ): string {
+        $bytes = ltrim( $bytes, "\x00" );
+        if ( '' === $bytes ) {
+            $bytes = "\x00";
+        }
+        if ( ( ord( $bytes[0] ) & 0x80 ) !== 0 ) {
+            $bytes = "\x00" . $bytes;
+        }
+        return pack( 'Ca*a*', 0x02, $this->asn1_length( strlen( $bytes ) ), $bytes );
+    }
+
     private function jwk_to_pem( $n_b64, $e_b64 ) {
         $n = $this->base64url_decode( $n_b64 );
         $e = $this->base64url_decode( $e_b64 );
 
-        $modulus  = pack( 'Ca*a*', 0x02, $this->asn1_length( strlen( $n ) ), $n );
-        $exponent = pack( 'Ca*a*', 0x02, $this->asn1_length( strlen( $e ) ), $e );
+        $modulus  = $this->asn1_integer( $n );
+        $exponent = $this->asn1_integer( $e );
 
         $sequence   = pack( 'Ca*a*', 0x30, $this->asn1_length( strlen( $modulus . $exponent ) ), $modulus . $exponent );
-        $bit_string = pack( 'CCa*', 0x03, $this->asn1_length( strlen( $sequence ) + 1 ), "\x00" . $sequence );
+        $bit_string = pack( 'Ca*a*', 0x03, $this->asn1_length( strlen( $sequence ) + 1 ), "\x00" . $sequence );
 
         $rsa_oid = pack( 'H*', '300d06092a864886f70d0101010500' );
         $pub_key = pack( 'Ca*a*', 0x30, $this->asn1_length( strlen( $rsa_oid . $bit_string ) ), $rsa_oid . $bit_string );
@@ -159,10 +238,61 @@ class AIM_OAuth_OIDC_SSO {
         return chr( 0x80 | strlen( $data ) ) . $data;
     }
 
-    private function verify_and_decode_id_token( $id_token, $jwks_url ) {
-        $parts = explode( '.', $id_token );
+    private function fetch_jwks( string $jwks_url, bool $bypass_cache = false ) {
+        $cache_key = 'aim_oauth_jwks_' . substr( hash( 'sha256', $jwks_url ), 0, 32 );
+
+        if ( ! $bypass_cache ) {
+            $cached = get_transient( $cache_key );
+            if ( is_array( $cached ) && ! empty( $cached['keys'] ) ) {
+                return $cached;
+            }
+        }
+
+        $response = wp_remote_get( $jwks_url, array( 'timeout' => 10 ) );
+        if ( is_wp_error( $response ) ) {
+            return new WP_Error( 'jwt_jwks_fetch_failed', 'Failed to fetch JWKS: ' . $response->get_error_message() );
+        }
+
+        $status_code = (int) wp_remote_retrieve_response_code( $response );
+        if ( $status_code !== 200 ) {
+            return new WP_Error( 'jwt_jwks_http_error', 'JWKS endpoint returned HTTP ' . $status_code . '.' );
+        }
+
+        $jwks_data = json_decode( wp_remote_retrieve_body( $response ), true );
+        if ( ! is_array( $jwks_data ) || empty( $jwks_data['keys'] ) || ! is_array( $jwks_data['keys'] ) ) {
+            return new WP_Error( 'jwt_jwks_invalid', 'Invalid or empty JWKS payload.' );
+        }
+
+        set_transient( $cache_key, $jwks_data, DAY_IN_SECONDS );
+        return $jwks_data;
+    }
+
+    private function find_rsa_jwk_pem( array $jwks_data, string $kid ): ?string {
+        if ( empty( $jwks_data['keys'] ) || ! is_array( $jwks_data['keys'] ) ) {
+            return null;
+        }
+
+        foreach ( $jwks_data['keys'] as $key ) {
+            if ( ! is_array( $key ) ) {
+                continue;
+            }
+            if ( isset( $key['kid'] ) && hash_equals( (string) $key['kid'], $kid ) ) {
+                if ( isset( $key['kty'] ) && $key['kty'] !== 'RSA' ) {
+                    continue;
+                }
+                if ( ! empty( $key['n'] ) && ! empty( $key['e'] ) ) {
+                    return $this->jwk_to_pem( (string) $key['n'], (string) $key['e'] );
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function verify_rs256_jwt( string $jwt, string $jwks_url, ?string $expected_iss = null, ?string $expected_aud = null ) {
+        $parts = explode( '.', $jwt );
         if ( count( $parts ) !== 3 ) {
-            return false;
+            return new WP_Error( 'jwt_malformed', 'Malformed JWT structure.' );
         }
 
         list( $header_b64, $payload_b64, $sig_b64 ) = $parts;
@@ -171,41 +301,78 @@ class AIM_OAuth_OIDC_SSO {
         $payload = json_decode( $this->base64url_decode( $payload_b64 ), true );
         $sig     = $this->base64url_decode( $sig_b64 );
 
-        if ( empty( $header['alg'] ) || empty( $header['kid'] ) || empty( $jwks_url ) ) {
-            return $payload;
+        if ( ! is_array( $header ) || ! is_array( $payload ) || false === $sig ) {
+            return new WP_Error( 'jwt_decode_failed', 'Failed to decode JWT header or payload.' );
         }
 
-        $cache_key = 'aim_oauth_jwks_' . md5( $jwks_url );
-        $jwks_data = get_transient( $cache_key );
+        $now = time();
+        if ( isset( $payload['exp'] ) && ( (int) $payload['exp'] + 60 ) < $now ) {
+            return new WP_Error( 'jwt_expired', 'JWT has expired.' );
+        }
 
-        if ( ! $jwks_data ) {
-            $response = wp_remote_get( $jwks_url, array( 'timeout' => 10 ) );
-            if ( ! is_wp_error( $response ) ) {
-                $jwks_data = json_decode( wp_remote_retrieve_body( $response ), true );
-                set_transient( $cache_key, $jwks_data, DAY_IN_SECONDS );
+        if ( isset( $payload['nbf'] ) && ( (int) $payload['nbf'] - 60 ) > $now ) {
+            return new WP_Error( 'jwt_not_yet_valid', 'JWT is not yet valid.' );
+        }
+
+        if ( null !== $expected_iss && '' !== $expected_iss ) {
+            $token_iss = isset( $payload['iss'] ) ? rtrim( (string) $payload['iss'], '/' ) : '';
+            if ( '' === $token_iss || ! hash_equals( rtrim( $expected_iss, '/' ), $token_iss ) ) {
+                return new WP_Error( 'jwt_invalid_iss', 'JWT issuer mismatch.' );
             }
         }
 
-        if ( empty( $jwks_data['keys'] ) ) {
-            return $payload;
-        }
-
-        $public_key_pem = null;
-        foreach ( $jwks_data['keys'] as $key ) {
-            if ( isset( $key['kid'] ) && $key['kid'] === $header['kid'] ) {
-                if ( isset( $key['n'] ) && isset( $key['e'] ) ) {
-                    $public_key_pem = $this->jwk_to_pem( $key['n'], $key['e'] );
-                    break;
+        if ( null !== $expected_aud && '' !== $expected_aud ) {
+            $aud       = $payload['aud'] ?? null;
+            $aud_match = false;
+            if ( is_string( $aud ) ) {
+                $aud_match = hash_equals( $expected_aud, $aud );
+            } elseif ( is_array( $aud ) ) {
+                foreach ( $aud as $aud_item ) {
+                    if ( is_string( $aud_item ) && hash_equals( $expected_aud, $aud_item ) ) {
+                        $aud_match = true;
+                        break;
+                    }
                 }
             }
+            if ( ! $aud_match ) {
+                return new WP_Error( 'jwt_invalid_aud', 'JWT audience mismatch.' );
+            }
         }
 
-        if ( $public_key_pem && $header['alg'] === 'RS256' ) {
+        if ( '' !== trim( $jwks_url ) ) {
+            if ( empty( $header['alg'] ) || $header['alg'] !== 'RS256' ) {
+                return new WP_Error( 'jwt_invalid_alg', 'Unsupported JWT algorithm; RS256 is required.' );
+            }
+
+            if ( empty( $header['kid'] ) || ! is_string( $header['kid'] ) ) {
+                return new WP_Error( 'jwt_missing_kid', 'JWT header is missing required kid claim.' );
+            }
+
+            $jwks_data = $this->fetch_jwks( $jwks_url, false );
+            if ( is_wp_error( $jwks_data ) ) {
+                return $jwks_data;
+            }
+
+            $public_key_pem = $this->find_rsa_jwk_pem( $jwks_data, $header['kid'] );
+
+            // Retry once bypassing cache on kid miss to handle key rotation
+            if ( null === $public_key_pem ) {
+                $jwks_data = $this->fetch_jwks( $jwks_url, true );
+                if ( is_wp_error( $jwks_data ) ) {
+                    return $jwks_data;
+                }
+                $public_key_pem = $this->find_rsa_jwk_pem( $jwks_data, $header['kid'] );
+            }
+
+            if ( null === $public_key_pem ) {
+                return new WP_Error( 'jwt_unknown_kid', 'Unable to find matching signing key in JWKS.' );
+            }
+
             $data_to_verify = $header_b64 . '.' . $payload_b64;
             $verified       = openssl_verify( $data_to_verify, $sig, $public_key_pem, OPENSSL_ALGO_SHA256 );
 
             if ( $verified !== 1 ) {
-                wp_die( 'Security check failed: Invalid ID Token signature.' );
+                return new WP_Error( 'jwt_invalid_signature', 'Invalid JWT signature.' );
             }
         }
 
@@ -326,6 +493,8 @@ class AIM_OAuth_OIDC_SSO {
         register_setting( $this->group_attributes, 'aim_oauth_attr_username', array( 'default' => 'preferred_username' ) );
         register_setting( $this->group_attributes, 'aim_oauth_attr_first_name', array( 'default' => 'given_name' ) );
         register_setting( $this->group_attributes, 'aim_oauth_attr_last_name', array( 'default' => 'family_name' ) );
+        register_setting( $this->group_attributes, 'aim_oauth_attr_display_name', array( 'default' => 'name' ) );
+        register_setting( $this->group_attributes, 'aim_oauth_attr_avatar', array( 'default' => 'picture' ) );
         register_setting( $this->group_attributes, 'aim_oauth_default_role', array( 'default' => 'subscriber' ) );
 
         // Tab 4: WooCommerce
@@ -333,6 +502,32 @@ class AIM_OAuth_OIDC_SSO {
 
         // Tab 5: REST API Protection
         register_setting( $this->group_rest, 'aim_oauth_rest_protection_mode', array( 'default' => 'open' ) );
+
+        // Tab 6: Profile Context
+        register_setting(
+            $this->group_profile,
+            'aim_profile_mode',
+            array(
+                'default'           => 'auto',
+                'sanitize_callback' => array( $this, 'sanitize_profile_mode' ),
+            )
+        );
+        register_setting(
+            $this->group_profile,
+            'aim_profile_api_url',
+            array(
+                'default'           => '',
+                'sanitize_callback' => array( $this, 'sanitize_base_url' ),
+            )
+        );
+        register_setting(
+            $this->group_profile,
+            'aim_profile_hub_url',
+            array(
+                'default'           => '',
+                'sanitize_callback' => array( $this, 'sanitize_base_url' ),
+            )
+        );
     }
 
     public function render_settings_page() {
@@ -340,13 +535,15 @@ class AIM_OAuth_OIDC_SSO {
             return;
         }
 
-        $active_tab   = isset( $_GET['tab'] ) ? sanitize_text_field( $_GET['tab'] ) : 'general';
-        $callback_url = site_url( '/?oauth_callback=1' );
-        $backdoor_key = get_option( 'aim_oauth_backdoor_key', self::generate_6char_random_key() );
-        $backdoor_url = site_url( '/wp-login.php?bypass_oauth=' . esc_attr( $backdoor_key ) );
-        $auth_method  = get_option( 'aim_oauth_auth_method', 'client_secret_pkce' );
-        $rest_mode    = get_option( 'aim_oauth_rest_protection_mode', 'open' );
-        $woo_status   = $this->is_woocommerce_active() ? '<span style="color:green; font-weight:bold;">Detected & Active</span>' : '<span style="color:#666;">Not Active</span>';
+        $active_tab           = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'general';
+        $callback_url         = site_url( '/?oauth_callback=1' );
+        $profile_callback_url = site_url( '/?aim_profile_callback=1' );
+        $backdoor_key         = get_option( 'aim_oauth_backdoor_key', self::generate_6char_random_key() );
+        $backdoor_url         = site_url( '/wp-login.php?bypass_oauth=' . esc_attr( $backdoor_key ) );
+        $auth_method          = get_option( 'aim_oauth_auth_method', 'client_secret_pkce' );
+        $rest_mode            = get_option( 'aim_oauth_rest_protection_mode', 'open' );
+        $profile_mode         = get_option( 'aim_profile_mode', 'auto' );
+        $woo_status           = $this->is_woocommerce_active() ? '<span style="color:green; font-weight:bold;">Detected & Active</span>' : '<span style="color:#666;">Not Active</span>';
 
         $current_option_group = $this->group_general;
         if ( $active_tab === 'endpoints' ) {
@@ -357,6 +554,8 @@ class AIM_OAuth_OIDC_SSO {
             $current_option_group = $this->group_woo;
         } elseif ( $active_tab === 'rest_api' ) {
             $current_option_group = $this->group_rest;
+        } elseif ( $active_tab === 'profile' ) {
+            $current_option_group = $this->group_profile;
         }
 
         $get_tab_url = function( $tab_name ) {
@@ -373,6 +572,7 @@ class AIM_OAuth_OIDC_SSO {
                 <a href="<?php echo esc_url( $get_tab_url( 'attributes' ) ); ?>" class="nav-tab <?php echo $active_tab == 'attributes' ? 'nav-tab-active' : ''; ?>">Attribute & Role Mapping</a>
                 <a href="<?php echo esc_url( $get_tab_url( 'woocommerce' ) ); ?>" class="nav-tab <?php echo $active_tab == 'woocommerce' ? 'nav-tab-active' : ''; ?>">WooCommerce</a>
                 <a href="<?php echo esc_url( $get_tab_url( 'rest_api' ) ); ?>" class="nav-tab <?php echo $active_tab == 'rest_api' ? 'nav-tab-active' : ''; ?>">REST API Protection</a>
+                <a href="<?php echo esc_url( $get_tab_url( 'profile' ) ); ?>" class="nav-tab <?php echo $active_tab == 'profile' ? 'nav-tab-active' : ''; ?>">Profile Context</a>
             </h2>
 
             <form method="post" action="options.php" style="margin-top: 20px;">
@@ -478,6 +678,17 @@ class AIM_OAuth_OIDC_SSO {
                             <td><input type="text" name="aim_oauth_attr_last_name" value="<?php echo esc_attr( get_option( 'aim_oauth_attr_last_name', 'family_name' ) ); ?>" class="regular-text" /></td>
                         </tr>
                         <tr valign="top">
+                            <th scope="row">Display Name Attribute Claim</th>
+                            <td><input type="text" name="aim_oauth_attr_display_name" value="<?php echo esc_attr( get_option( 'aim_oauth_attr_display_name', 'name' ) ); ?>" class="regular-text" /></td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row">Avatar / Picture Attribute Claim</th>
+                            <td>
+                                <input type="text" name="aim_oauth_attr_avatar" value="<?php echo esc_attr( get_option( 'aim_oauth_attr_avatar', 'picture' ) ); ?>" class="regular-text" />
+                                <p class="description">OIDC <code>/userinfo</code> claim used to sync user avatars when no active external Profile avatar is set.</p>
+                            </td>
+                        </tr>
+                        <tr valign="top">
                             <th scope="row">Default Assigned Role</th>
                             <td>
                                 <select name="aim_oauth_default_role">
@@ -523,6 +734,49 @@ class AIM_OAuth_OIDC_SSO {
                             </td>
                         </tr>
                     </table>
+
+                <?php elseif ( $active_tab == 'profile' ) : ?>
+                    <?php
+                    $api_url_overridden = ( defined( 'AIM_PROFILE_API_URL' ) && ! empty( AIM_PROFILE_API_URL ) ) || ( is_string( getenv( 'AIM_PROFILE_API_URL' ) ) && '' !== trim( (string) getenv( 'AIM_PROFILE_API_URL' ) ) );
+                    $hub_url_overridden = ( defined( 'AIM_PROFILE_HUB_URL' ) && ! empty( AIM_PROFILE_HUB_URL ) ) || ( is_string( getenv( 'AIM_PROFILE_HUB_URL' ) ) && '' !== trim( (string) getenv( 'AIM_PROFILE_HUB_URL' ) ) );
+                    ?>
+                    <table class="form-table">
+                        <tr valign="top">
+                            <th scope="row">Profile Resolution Mode</th>
+                            <td>
+                                <select name="aim_profile_mode" style="min-width: 350px;">
+                                    <option value="auto" <?php selected( 'auto', $profile_mode ); ?>>Auto (Recommended)</option>
+                                    <option value="userinfo_only" <?php selected( 'userinfo_only', $profile_mode ); ?>>UserInfo Only</option>
+                                    <option value="profile_app" <?php selected( 'profile_app', $profile_mode ); ?>>Profile</option>
+                                </select>
+                                <p class="description" style="margin-top: 10px;">
+                                    <strong>Auto:</strong> Uses OIDC <code>/userinfo</code> claims for standard Identity Providers, or resolves an external Profile when Profile API URL is configured and <code>/userinfo</code> omits persona claims.<br />
+                                    <strong>UserInfo Only:</strong> Always completes login directly from OIDC <code>/userinfo</code> claims.<br />
+                                    <strong>Profile:</strong> Always resolves the active Profile via the configured Profile API and Profile Hub.
+                                </p>
+                            </td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row">Profile API URL</th>
+                            <td>
+                                <input type="url" name="aim_profile_api_url" value="<?php echo esc_attr( get_option( 'aim_profile_api_url', '' ) ); ?>" class="regular-text" placeholder="https://api.advanced.im" />
+                                <p class="description">Base URL for the Profile API (can be overridden via <code>AIM_PROFILE_API_URL</code> constant or environment variable).</p>
+                                <?php if ( $api_url_overridden ) : ?>
+                                    <p class="description" style="color: #0073aa;"><strong>Active override:</strong> <code><?php echo esc_html( self::get_profile_api_url() ); ?></code></p>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row">Profile Hub URL</th>
+                            <td>
+                                <input type="url" name="aim_profile_hub_url" value="<?php echo esc_attr( get_option( 'aim_profile_hub_url', '' ) ); ?>" class="regular-text" placeholder="https://advanced.im" />
+                                <p class="description">Base URL for the Profile Hub selection UI (can be overridden via <code>AIM_PROFILE_HUB_URL</code> constant or environment variable).</p>
+                                <?php if ( $hub_url_overridden ) : ?>
+                                    <p class="description" style="color: #0073aa;"><strong>Active override:</strong> <code><?php echo esc_html( self::get_profile_hub_url() ); ?></code></p>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                    </table>
                 <?php endif; ?>
 
                 <?php submit_button(); ?>
@@ -534,6 +788,10 @@ class AIM_OAuth_OIDC_SSO {
                 <tr>
                     <td><strong>Redirect / Callback URL:</strong></td>
                     <td><code><?php echo esc_url( $callback_url ); ?></code></td>
+                </tr>
+                <tr>
+                    <td><strong>Profile Callback URL:</strong></td>
+                    <td><code><?php echo esc_url( $profile_callback_url ); ?></code></td>
                 </tr>
                 <tr>
                     <td><strong>Emergency Admin Bypass URL:</strong></td>
@@ -708,14 +966,15 @@ class AIM_OAuth_OIDC_SSO {
             return;
         }
 
-        $saved_state = $_SESSION['aim_oauth_state'] ?? '';
-        if ( ! isset( $_GET['state'] ) || empty( $saved_state ) || ! wp_verify_nonce( $_GET['state'], 'aim_oauth_oidc_state_nonce' ) ) {
+        $state       = isset( $_GET['state'] ) ? sanitize_text_field( wp_unslash( $_GET['state'] ) ) : '';
+        $saved_state = isset( $_SESSION['aim_oauth_state'] ) ? (string) $_SESSION['aim_oauth_state'] : '';
+        if ( empty( $state ) || empty( $saved_state ) || ! hash_equals( $saved_state, $state ) || ! wp_verify_nonce( $state, 'aim_oauth_oidc_state_nonce' ) ) {
             wp_die( 'Security check failed: State parameter mismatch or expired session.' );
         }
 
         unset( $_SESSION['aim_oauth_state'] );
 
-        $code          = sanitize_text_field( $_GET['code'] );
+        $code          = sanitize_text_field( wp_unslash( $_GET['code'] ) );
         $client_id     = get_option( 'aim_oauth_client_id' );
         $client_secret = get_option( 'aim_oauth_client_secret' );
         $auth_method   = get_option( 'aim_oauth_auth_method', 'client_secret_pkce' );
@@ -760,7 +1019,10 @@ class AIM_OAuth_OIDC_SSO {
         $user_claims = array();
 
         if ( $id_token ) {
-            $id_token_claims = $this->verify_and_decode_id_token( $id_token, $jwks_url );
+            $id_token_claims = $this->verify_rs256_jwt( (string) $id_token, (string) $jwks_url, null, (string) $client_id );
+            if ( is_wp_error( $id_token_claims ) ) {
+                wp_die( esc_html( 'Security check failed: ' . $id_token_claims->get_error_message() ) );
+            }
             if ( is_array( $id_token_claims ) ) {
                 $user_claims = array_merge( $user_claims, $id_token_claims );
             }
@@ -782,31 +1044,164 @@ class AIM_OAuth_OIDC_SSO {
             }
         }
 
-        $this->authenticate_user( $user_claims );
+        $this->authenticate_user( $user_claims, is_string( $access_token ) ? $access_token : null );
     }
 
     /* ==========================================================================
-       7. PROVISION & AUTHENTICATE USER
+       7. PROVISION, AUTHENTICATE USER & DUAL-MODE PROFILE RESOLUTION
        ========================================================================== */
 
-    private function authenticate_user( $claims ) {
-        $email_key      = get_option( 'aim_oauth_attr_email', 'email' );
-        $username_key   = get_option( 'aim_oauth_attr_username', 'preferred_username' );
-        $first_name_key = get_option( 'aim_oauth_attr_first_name', 'given_name' );
-        $last_name_key  = get_option( 'aim_oauth_attr_last_name', 'family_name' );
-        $default_role   = get_option( 'aim_oauth_default_role', 'subscriber' );
+    private function find_user_by_oidc_claims( array $claims ): ?WP_User {
+        $email_key = get_option( 'aim_oauth_attr_email', 'email' );
+        $sub       = isset( $claims['sub'] ) ? sanitize_text_field( (string) $claims['sub'] ) : '';
+        $iss       = isset( $claims['iss'] ) ? esc_url_raw( (string) $claims['iss'] ) : '';
+        $email     = isset( $claims[ $email_key ] ) ? sanitize_email( (string) $claims[ $email_key ] ) : '';
 
-        $email = isset( $claims[ $email_key ] ) ? sanitize_email( $claims[ $email_key ] ) : '';
+        if ( '' !== $sub ) {
+            $meta_query = array(
+                'relation' => 'AND',
+                array(
+                    'key'     => 'aim_oidc_sub',
+                    'value'   => $sub,
+                    'compare' => '=',
+                ),
+            );
 
-        if ( empty( $email ) ) {
-            wp_die( 'Authentication failed: Could not extract email.' );
+            if ( '' !== $iss ) {
+                $meta_query[] = array(
+                    'key'     => 'aim_oidc_iss',
+                    'value'   => $iss,
+                    'compare' => '=',
+                );
+            }
+
+            $matched = get_users( array(
+                'meta_query' => $meta_query,
+                'number'     => 1,
+            ) );
+
+            if ( ! empty( $matched ) && $matched[0] instanceof WP_User ) {
+                return $matched[0];
+            }
         }
 
-        $user = get_user_by( 'email', $email );
+        if ( '' !== $email ) {
+            $user = get_user_by( 'email', $email );
+            if ( $user instanceof WP_User ) {
+                if ( '' !== $sub ) {
+                    update_user_meta( $user->ID, 'aim_oidc_sub', $sub );
+                }
+                if ( '' !== $iss ) {
+                    update_user_meta( $user->ID, 'aim_oidc_iss', $iss );
+                }
+                return $user;
+            }
+        }
+
+        return null;
+    }
+
+    private function extract_base_domain( string $url ): string {
+        $host = wp_parse_url( $url, PHP_URL_HOST );
+        if ( ! is_string( $host ) || '' === $host ) {
+            return '';
+        }
+        $host = strtolower( $host );
+        if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+            return $host;
+        }
+        $parts = explode( '.', $host );
+        if ( count( $parts ) >= 2 ) {
+            return implode( '.', array_slice( $parts, -2 ) );
+        }
+        return $host;
+    }
+
+    private function is_decoupled_idp_issuer( string $iss ): bool {
+        if ( '' === $iss ) {
+            return false;
+        }
+
+        $iss_domain = $this->extract_base_domain( $iss );
+        if ( '' === $iss_domain ) {
+            return false;
+        }
+
+        $hub_url = self::get_profile_hub_url();
+        $api_url = self::get_profile_api_url();
+
+        $hub_domain = '' !== $hub_url ? $this->extract_base_domain( $hub_url ) : '';
+        $api_domain = '' !== $api_url ? $this->extract_base_domain( $api_url ) : '';
+
+        return ( '' !== $hub_domain && $iss_domain === $hub_domain )
+            || ( '' !== $api_domain && $iss_domain === $api_domain );
+    }
+
+    private function should_use_profile_app( array $claims, ?string $access_token ): bool {
+        $profile_mode    = get_option( 'aim_profile_mode', 'auto' );
+        $profile_api_url = self::get_profile_api_url();
+
+        if ( $profile_mode === 'userinfo_only' ) {
+            return false;
+        }
+
+        if ( '' === $profile_api_url || empty( $access_token ) ) {
+            return false;
+        }
+
+        if ( $profile_mode === 'profile_app' ) {
+            return true;
+        }
+
+        // 'auto' mode: use /userinfo directly if username claim is present and issuer is not our decoupled IdP
+        $username_key = get_option( 'aim_oauth_attr_username', 'preferred_username' );
+        $has_username = ! empty( $claims[ $username_key ] );
+        $iss          = isset( $claims['iss'] ) ? (string) $claims['iss'] : '';
+
+        if ( $has_username && ! $this->is_decoupled_idp_issuer( $iss ) ) {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function authenticate_user( array $claims, ?string $access_token = null ) {
+        $email_key        = get_option( 'aim_oauth_attr_email', 'email' );
+        $username_key     = get_option( 'aim_oauth_attr_username', 'preferred_username' );
+        $first_name_key   = get_option( 'aim_oauth_attr_first_name', 'given_name' );
+        $last_name_key    = get_option( 'aim_oauth_attr_last_name', 'family_name' );
+        $display_name_key = get_option( 'aim_oauth_attr_display_name', 'name' );
+        $avatar_key       = get_option( 'aim_oauth_attr_avatar', 'picture' );
+        $default_role     = get_option( 'aim_oauth_default_role', 'subscriber' );
+
+        $email = isset( $claims[ $email_key ] ) ? sanitize_email( (string) $claims[ $email_key ] ) : '';
+        $sub   = isset( $claims['sub'] ) ? sanitize_text_field( (string) $claims['sub'] ) : '';
+        $iss   = isset( $claims['iss'] ) ? esc_url_raw( (string) $claims['iss'] ) : '';
+
+        $user = $this->find_user_by_oidc_claims( $claims );
 
         if ( ! $user ) {
-            $username = ! empty( $claims[ $username_key ] ) ? $claims[ $username_key ] : strstr( $email, '@', true );
-            $username = sanitize_user( $username );
+            if ( empty( $email ) ) {
+                wp_die( 'Authentication failed: Could not extract email.' );
+            }
+
+            $raw_username = '';
+            if ( ! empty( $claims[ $username_key ] ) ) {
+                $raw_username = (string) $claims[ $username_key ];
+            } else {
+                $email_prefix = strstr( $email, '@', true );
+                if ( is_string( $email_prefix ) && '' !== $email_prefix ) {
+                    $raw_username = $email_prefix;
+                }
+            }
+
+            $username = sanitize_user( $raw_username, true );
+            if ( '' === $username ) {
+                $sub_clean = preg_replace( '/[^a-zA-Z0-9]/', '', $sub );
+                $username  = ! empty( $sub_clean )
+                    ? 'user_' . substr( $sub_clean, 0, 8 )
+                    : 'user_' . wp_generate_password( 8, false, false );
+            }
 
             $base_username = $username;
             $counter       = 1;
@@ -819,7 +1214,7 @@ class AIM_OAuth_OIDC_SSO {
             $user_id         = wp_create_user( $username, $random_password, $email );
 
             if ( is_wp_error( $user_id ) ) {
-                wp_die( 'Failed to provision account: ' . $user_id->get_error_message() );
+                wp_die( esc_html( 'Failed to provision account: ' . $user_id->get_error_message() ) );
             }
 
             $user = get_user_by( 'id', $user_id );
@@ -830,13 +1225,48 @@ class AIM_OAuth_OIDC_SSO {
                 $user->set_role( $default_role );
             }
 
-            wp_update_user( array(
-                'ID'         => $user_id,
-                'first_name' => sanitize_text_field( $claims[ $first_name_key ] ?? '' ),
-                'last_name'  => sanitize_text_field( $claims[ $last_name_key ] ?? '' ),
-            ));
+            if ( '' !== $sub ) {
+                update_user_meta( $user->ID, 'aim_oidc_sub', $sub );
+            }
+            if ( '' !== $iss ) {
+                update_user_meta( $user->ID, 'aim_oidc_iss', $iss );
+            }
         }
 
+        // Sync /userinfo profile attributes on every login whenever present in claims
+        $update_data = array( 'ID' => $user->ID );
+        if ( ! empty( $claims[ $first_name_key ] ) ) {
+            $update_data['first_name'] = sanitize_text_field( (string) $claims[ $first_name_key ] );
+        }
+        if ( ! empty( $claims[ $last_name_key ] ) ) {
+            $update_data['last_name'] = sanitize_text_field( (string) $claims[ $last_name_key ] );
+        }
+        if ( ! empty( $claims[ $display_name_key ] ) ) {
+            $update_data['display_name'] = sanitize_text_field( (string) $claims[ $display_name_key ] );
+        }
+        if ( count( $update_data ) > 1 ) {
+            wp_update_user( $update_data );
+        }
+
+        if ( ! empty( $claims[ $avatar_key ] ) ) {
+            $avatar_url = esc_url_raw( (string) $claims[ $avatar_key ] );
+            if ( '' !== $avatar_url ) {
+                update_user_meta( $user->ID, 'aim_idp_avatar_url', $avatar_url );
+            }
+        }
+
+        $return_to = isset( $_SESSION['aim_oauth_return_to'] ) ? (string) $_SESSION['aim_oauth_return_to'] : '';
+        unset( $_SESSION['aim_oauth_return_to'] );
+
+        if ( $this->should_use_profile_app( $claims, $access_token ) ) {
+            $this->resolve_active_profile( $user, (string) $access_token, $return_to );
+            return;
+        }
+
+        $this->complete_login_redirect( $user, $return_to );
+    }
+
+    private function establish_wp_session( WP_User $user ): void {
         if ( ob_get_level() ) {
             ob_end_clean();
         }
@@ -845,11 +1275,14 @@ class AIM_OAuth_OIDC_SSO {
         wp_set_current_user( $user->ID );
         wp_set_auth_cookie( $user->ID, true );
         do_action( 'wp_login', $user->user_login, $user );
+    }
 
-        $return_to = $_SESSION['aim_oauth_return_to'] ?? '';
-        unset( $_SESSION['aim_oauth_return_to'] );
+    private function complete_login_redirect( WP_User $user, string $return_to = '', bool $session_established = false ): void {
+        if ( ! $session_established ) {
+            $this->establish_wp_session( $user );
+        }
 
-        if ( ! empty( $return_to ) ) {
+        if ( '' !== $return_to ) {
             wp_safe_redirect( esc_url_raw( $return_to ) );
         } elseif ( $this->is_woocommerce_active() && ! wp_is_maintenance_mode() ) {
             wp_safe_redirect( wc_get_page_permalink( 'myaccount' ) );
@@ -859,7 +1292,420 @@ class AIM_OAuth_OIDC_SSO {
         exit;
     }
 
-    public function handle_logout() {
+    private function apply_active_profile( WP_User $user, string $profile_token, array $profile_data ): void {
+        $active_profile = array(
+            'profile_id'   => sanitize_text_field( (string) ( $profile_data['profile_id'] ?? $profile_data['id'] ?? '' ) ),
+            'handle'       => sanitize_text_field( (string) ( $profile_data['handle'] ?? '' ) ),
+            'display_name' => sanitize_text_field( (string) ( $profile_data['display_name'] ?? '' ) ),
+            'avatar_url'   => esc_url_raw( (string) ( $profile_data['avatar_url'] ?? '' ) ),
+        );
+
+        update_user_meta( $user->ID, 'aim_profile_token', $profile_token );
+        update_user_meta( $user->ID, 'aim_active_profile', $active_profile );
+
+        $display_name = '' !== $active_profile['display_name']
+            ? $active_profile['display_name']
+            : ( '' !== $active_profile['handle'] ? $active_profile['handle'] : $user->display_name );
+
+        $nickname = '' !== $active_profile['handle'] ? $active_profile['handle'] : $display_name;
+
+        wp_update_user( array(
+            'ID'           => $user->ID,
+            'display_name' => $display_name,
+            'nickname'     => $nickname,
+        ) );
+    }
+
+    private function redirect_to_profile_hub( WP_User $user, string $return_to, string $access_token = '', bool $is_switch = false ): void {
+        $profile_hub_url = self::get_profile_hub_url();
+        if ( '' === $profile_hub_url ) {
+            wp_die( 'Profile Hub URL is not configured.' );
+        }
+
+        $client_id     = (string) get_option( 'aim_oauth_client_id', '' );
+        $profile_state = bin2hex( random_bytes( 16 ) );
+
+        set_transient(
+            'aim_profile_handoff_' . $user->ID,
+            array(
+                'return_to'    => $return_to,
+                'access_token' => $access_token,
+                'state'        => $profile_state,
+            ),
+            10 * MINUTE_IN_SECONDS
+        );
+
+        $query_args = array(
+            'client_id' => $client_id,
+            'platform'  => 'wordpress',
+            'return_to' => site_url( '/?aim_profile_callback=1' ),
+            'state'     => $profile_state,
+        );
+
+        if ( $is_switch ) {
+            $query_args['prompt'] = 'select_profile';
+        }
+
+        $hub_redirect_url = add_query_arg( $query_args, $profile_hub_url . '/profiles/select' );
+        $hub_host         = wp_parse_url( $profile_hub_url, PHP_URL_HOST );
+
+        if ( is_string( $hub_host ) && '' !== $hub_host ) {
+            add_filter(
+                'allowed_redirect_hosts',
+                static function ( $hosts ) use ( $hub_host ) {
+                    $hosts[] = $hub_host;
+                    return array_unique( $hosts );
+                }
+            );
+        }
+
+        wp_safe_redirect( $hub_redirect_url );
+        exit;
+    }
+
+    private function resolve_active_profile( WP_User $user, string $access_token, string $return_to ): void {
+        $profile_api_url = self::get_profile_api_url();
+        $profile_mode    = get_option( 'aim_profile_mode', 'auto' );
+        $client_id       = (string) get_option( 'aim_oauth_client_id', '' );
+
+        $response = wp_remote_post(
+            $profile_api_url . '/me/profiles/resolve',
+            array(
+                'timeout' => 10,
+                'headers' => array(
+                    'Authorization' => 'Bearer ' . $access_token,
+                    'Content-Type'  => 'application/json',
+                    'Accept'        => 'application/json',
+                ),
+                'body'    => wp_json_encode( array(
+                    'client_id' => $client_id,
+                    'platform'  => 'wordpress',
+                ) ),
+            )
+        );
+
+        if ( is_wp_error( $response ) ) {
+            error_log( 'AIM OAuth SSO Profile resolution error: ' . $response->get_error_message() );
+            if ( $profile_mode === 'profile_app' ) {
+                wp_die( esc_html( 'Profile resolution failed: ' . $response->get_error_message() ) );
+            }
+            $this->complete_login_redirect( $user, $return_to );
+            return;
+        }
+
+        $status_code = (int) wp_remote_retrieve_response_code( $response );
+        $body        = json_decode( wp_remote_retrieve_body( $response ), true );
+
+        if ( $status_code === 200 && is_array( $body ) ) {
+            $profile_token = (string) ( $body['profile_token'] ?? $body['token'] ?? '' );
+            if ( '' === $profile_token ) {
+                if ( $profile_mode === 'profile_app' ) {
+                    wp_die( 'Profile resolution failed: Missing profile token in response.' );
+                }
+                $this->complete_login_redirect( $user, $return_to );
+                return;
+            }
+
+            $jwks_url = $profile_api_url . '/.well-known/profile-jwks.json';
+            $verified = $this->verify_rs256_jwt( $profile_token, $jwks_url );
+            if ( is_wp_error( $verified ) ) {
+                wp_die( esc_html( 'Profile token verification failed: ' . $verified->get_error_message() ) );
+            }
+
+            $expected_sub = (string) get_user_meta( $user->ID, 'aim_oidc_sub', true );
+            if ( '' !== $expected_sub && ( empty( $verified['sub'] ) || ! hash_equals( $expected_sub, (string) $verified['sub'] ) ) ) {
+                wp_die( 'Profile token verification failed: Subject mismatch.' );
+            }
+
+            $profile_data = isset( $body['profile'] ) && is_array( $body['profile'] ) ? $body['profile'] : $verified;
+            $this->apply_active_profile( $user, $profile_token, $profile_data );
+            $this->complete_login_redirect( $user, $return_to );
+            return;
+        }
+
+        if ( $status_code === 428 || $status_code === 403 ) {
+            $this->establish_wp_session( $user );
+            $this->redirect_to_profile_hub( $user, $return_to, $access_token, false );
+            return;
+        }
+
+        error_log( 'AIM OAuth SSO Profile resolution unexpected HTTP status: ' . $status_code );
+        if ( $profile_mode === 'profile_app' ) {
+            wp_die( esc_html( 'Profile resolution failed with HTTP ' . $status_code . '.' ) );
+        }
+        $this->complete_login_redirect( $user, $return_to );
+    }
+
+    /* ==========================================================================
+       7B. PROFILE CALLBACK, SWITCHER UI, AVATARS, API HELPER & LOGOUT
+       ========================================================================== */
+
+    public function handle_profile_callback() {
+        if ( ! isset( $_GET['aim_profile_callback'] ) ) {
+            return;
+        }
+
+        if ( ! is_user_logged_in() ) {
+            wp_die( 'Authentication required to complete profile selection.' );
+        }
+
+        $user          = wp_get_current_user();
+        $transient_key = 'aim_profile_handoff_' . $user->ID;
+        $handoff       = get_transient( $transient_key );
+        delete_transient( $transient_key );
+
+        $state = isset( $_GET['state'] ) ? sanitize_text_field( wp_unslash( $_GET['state'] ) ) : '';
+        if ( ! is_array( $handoff ) || empty( $handoff['state'] ) || '' === $state || ! hash_equals( (string) $handoff['state'], $state ) ) {
+            wp_die( 'Security check failed: Invalid or expired profile selection state.' );
+        }
+
+        $ticket = isset( $_GET['profile_ticket'] ) ? sanitize_text_field( wp_unslash( $_GET['profile_ticket'] ) ) : '';
+        if ( '' === $ticket ) {
+            wp_die( 'Profile selection failed: Missing profile ticket.' );
+        }
+
+        $profile_api_url = self::get_profile_api_url();
+        if ( '' === $profile_api_url ) {
+            wp_die( 'Profile API URL is not configured.' );
+        }
+
+        $client_id = (string) get_option( 'aim_oauth_client_id', '' );
+        $headers   = array(
+            'Content-Type' => 'application/json',
+            'Accept'       => 'application/json',
+        );
+
+        if ( ! empty( $handoff['access_token'] ) ) {
+            $headers['Authorization'] = 'Bearer ' . (string) $handoff['access_token'];
+        }
+
+        $response = wp_remote_post(
+            $profile_api_url . '/profiles/exchange-ticket',
+            array(
+                'timeout' => 10,
+                'headers' => $headers,
+                'body'    => wp_json_encode( array(
+                    'ticket'    => $ticket,
+                    'client_id' => $client_id,
+                ) ),
+            )
+        );
+
+        if ( is_wp_error( $response ) ) {
+            wp_die( esc_html( 'Profile ticket exchange error: ' . $response->get_error_message() ) );
+        }
+
+        $status_code = (int) wp_remote_retrieve_response_code( $response );
+        $body        = json_decode( wp_remote_retrieve_body( $response ), true );
+
+        if ( $status_code !== 200 || ! is_array( $body ) ) {
+            wp_die( esc_html( 'Profile ticket exchange failed with HTTP ' . $status_code . '.' ) );
+        }
+
+        $profile_token = (string) ( $body['profile_token'] ?? $body['token'] ?? '' );
+        if ( '' === $profile_token ) {
+            wp_die( 'Profile ticket exchange failed: Missing profile token.' );
+        }
+
+        $jwks_url = $profile_api_url . '/.well-known/profile-jwks.json';
+        $verified = $this->verify_rs256_jwt( $profile_token, $jwks_url );
+        if ( is_wp_error( $verified ) ) {
+            wp_die( esc_html( 'Profile token verification failed: ' . $verified->get_error_message() ) );
+        }
+
+        $expected_sub = (string) get_user_meta( $user->ID, 'aim_oidc_sub', true );
+        if ( '' === $expected_sub || empty( $verified['sub'] ) || ! hash_equals( $expected_sub, (string) $verified['sub'] ) ) {
+            wp_die( 'Profile token verification failed: Subject mismatch.' );
+        }
+
+        $profile_data = isset( $body['profile'] ) && is_array( $body['profile'] ) ? $body['profile'] : $verified;
+        $this->apply_active_profile( $user, $profile_token, $profile_data );
+
+        $return_to = isset( $handoff['return_to'] ) ? (string) $handoff['return_to'] : '';
+        $this->complete_login_redirect( $user, $return_to, true );
+    }
+
+    public function handle_switch_profile() {
+        if ( ! isset( $_GET['aim_switch_profile'] ) ) {
+            return;
+        }
+
+        if ( ! is_user_logged_in() ) {
+            wp_safe_redirect( wp_login_url() );
+            exit;
+        }
+
+        $nonce = isset( $_GET['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ) : '';
+        if ( '' === $nonce || ! wp_verify_nonce( $nonce, 'aim_switch_profile' ) ) {
+            wp_die( 'Security check failed: Invalid profile switch request.' );
+        }
+
+        $user      = wp_get_current_user();
+        $return_to = isset( $_GET['redirect_to'] ) ? esc_url_raw( wp_unslash( $_GET['redirect_to'] ) ) : '';
+        if ( '' === $return_to ) {
+            $referer   = wp_get_referer();
+            $return_to = is_string( $referer ) && '' !== $referer ? $referer : home_url();
+        }
+
+        $this->redirect_to_profile_hub( $user, $return_to, '', true );
+    }
+
+    public function filter_avatar_data( $args, $id_or_email ) {
+        $user_id = 0;
+
+        if ( is_numeric( $id_or_email ) ) {
+            $user_id = (int) $id_or_email;
+        } elseif ( $id_or_email instanceof WP_User ) {
+            $user_id = (int) $id_or_email->ID;
+        } elseif ( $id_or_email instanceof WP_Post ) {
+            $user_id = (int) $id_or_email->post_author;
+        } elseif ( $id_or_email instanceof WP_Comment ) {
+            if ( ! empty( $id_or_email->user_id ) ) {
+                $user_id = (int) $id_or_email->user_id;
+            } elseif ( ! empty( $id_or_email->comment_author_email ) ) {
+                $user = get_user_by( 'email', $id_or_email->comment_author_email );
+                if ( $user instanceof WP_User ) {
+                    $user_id = (int) $user->ID;
+                }
+            }
+        } elseif ( is_string( $id_or_email ) && is_email( $id_or_email ) ) {
+            $user = get_user_by( 'email', $id_or_email );
+            if ( $user instanceof WP_User ) {
+                $user_id = (int) $user->ID;
+            }
+        }
+
+        if ( $user_id <= 0 ) {
+            return $args;
+        }
+
+        $avatar_url     = '';
+        $active_profile = get_user_meta( $user_id, 'aim_active_profile', true );
+        if ( is_array( $active_profile ) && ! empty( $active_profile['avatar_url'] ) ) {
+            $avatar_url = esc_url_raw( (string) $active_profile['avatar_url'] );
+        }
+
+        if ( '' === $avatar_url ) {
+            $idp_avatar = get_user_meta( $user_id, 'aim_idp_avatar_url', true );
+            if ( is_string( $idp_avatar ) && '' !== $idp_avatar ) {
+                $avatar_url = esc_url_raw( $idp_avatar );
+            }
+        }
+
+        if ( '' !== $avatar_url ) {
+            $args['url']          = $avatar_url;
+            $args['found_avatar'] = true;
+        }
+
+        return $args;
+    }
+
+    public function add_admin_bar_profile_switcher( $wp_admin_bar ) {
+        if ( ! is_user_logged_in() || '' === self::get_profile_hub_url() ) {
+            return;
+        }
+
+        $active_profile = get_user_meta( get_current_user_id(), 'aim_active_profile', true );
+        if ( ! is_array( $active_profile ) || empty( $active_profile['handle'] ) ) {
+            return;
+        }
+
+        $handle     = ltrim( (string) $active_profile['handle'], '@' );
+        $switch_url = wp_nonce_url( site_url( '/?aim_switch_profile=1' ), 'aim_switch_profile' );
+
+        $wp_admin_bar->add_node( array(
+            'id'    => 'aim-switch-profile',
+            'title' => sprintf( 'Switch Profile: @%s', esc_html( $handle ) ),
+            'href'  => esc_url( $switch_url ),
+            'meta'  => array(
+                'title' => __( 'Switch Active Profile', 'aim-oauth-oidc-sso' ),
+            ),
+        ) );
+    }
+
+    public function render_switch_profile_shortcode( $atts = array() ): string {
+        if ( ! is_user_logged_in() || '' === self::get_profile_hub_url() ) {
+            return '';
+        }
+
+        $active_profile = get_user_meta( get_current_user_id(), 'aim_active_profile', true );
+        if ( ! is_array( $active_profile ) || empty( $active_profile['handle'] ) ) {
+            return '';
+        }
+
+        $atts = shortcode_atts(
+            array(
+                'class'       => 'aim-switch-profile-link',
+                'redirect_to' => '',
+            ),
+            is_array( $atts ) ? $atts : array(),
+            'aim_switch_profile'
+        );
+
+        $handle     = ltrim( (string) $active_profile['handle'], '@' );
+        $switch_url = site_url( '/?aim_switch_profile=1' );
+        if ( ! empty( $atts['redirect_to'] ) ) {
+            $switch_url = add_query_arg( 'redirect_to', esc_url_raw( (string) $atts['redirect_to'] ), $switch_url );
+        }
+        $switch_url = wp_nonce_url( $switch_url, 'aim_switch_profile' );
+
+        return sprintf(
+            '<a href="%s" class="%s">%s</a>',
+            esc_url( $switch_url ),
+            esc_attr( (string) $atts['class'] ),
+            esc_html( sprintf( 'Switch Profile: @%s', $handle ) )
+        );
+    }
+
+    public static function api_request( string $path, array $args = array() ) {
+        $base_url = self::get_profile_api_url();
+        if ( '' === $base_url ) {
+            return new WP_Error( 'aim_profile_api_unconfigured', 'Profile API URL is not configured.' );
+        }
+
+        $url     = $base_url . '/' . ltrim( $path, '/' );
+        $headers = isset( $args['headers'] ) && is_array( $args['headers'] ) ? $args['headers'] : array();
+
+        $has_accept        = false;
+        $has_profile_token = false;
+        foreach ( array_keys( $headers ) as $header_name ) {
+            $lower = strtolower( (string) $header_name );
+            if ( $lower === 'accept' ) {
+                $has_accept = true;
+            } elseif ( $lower === 'x-profile-token' ) {
+                $has_profile_token = true;
+            }
+        }
+
+        if ( ! $has_accept ) {
+            $headers['Accept'] = 'application/json';
+        }
+
+        if ( ! $has_profile_token ) {
+            $token = self::$rest_profile_token;
+            if ( empty( $token ) && is_user_logged_in() ) {
+                $token = (string) get_user_meta( get_current_user_id(), 'aim_profile_token', true );
+            }
+            if ( is_string( $token ) && '' !== $token ) {
+                $headers['X-Profile-Token'] = $token;
+            }
+        }
+
+        $args['headers'] = $headers;
+        if ( ! isset( $args['timeout'] ) ) {
+            $args['timeout'] = 10;
+        }
+
+        return wp_remote_request( $url, $args );
+    }
+
+    public function handle_logout( $user_id = 0 ) {
+        $uid = (int) $user_id;
+        if ( $uid > 0 ) {
+            delete_user_meta( $uid, 'aim_profile_token' );
+            delete_transient( 'aim_profile_handoff_' . $uid );
+        }
+
         if ( wp_is_maintenance_mode() || ( $this->is_woocommerce_active() && ! is_account_page() ) ) {
             wp_redirect( wp_login_url() );
         } elseif ( $this->is_woocommerce_active() ) {
@@ -878,6 +1724,10 @@ class AIM_OAuth_OIDC_SSO {
      * Authenticates incoming REST requests via Identity Provider Bearer token
      */
     public function authenticate_rest_bearer_token( $user_id ) {
+        self::$rest_profile_context = null;
+        self::$rest_profile_token   = null;
+        self::$rest_profile_error   = null;
+
         if ( ! empty( $user_id ) ) {
             return $user_id; // Already authenticated
         }
@@ -908,13 +1758,37 @@ class AIM_OAuth_OIDC_SSO {
             ),
         ));
 
-        if ( ! is_wp_error( $response ) && wp_remote_retrieve_response_code( $response ) === 200 ) {
-            $claims    = json_decode( wp_remote_retrieve_body( $response ), true );
-            $email_key = get_option( 'aim_oauth_attr_email', 'email' );
+        if ( ! is_wp_error( $response ) && (int) wp_remote_retrieve_response_code( $response ) === 200 ) {
+            $claims = json_decode( wp_remote_retrieve_body( $response ), true );
+            if ( is_array( $claims ) ) {
+                $user = $this->find_user_by_oidc_claims( $claims );
+                if ( $user instanceof WP_User ) {
+                    $raw_profile_token = isset( $_SERVER['HTTP_X_PROFILE_TOKEN'] ) ? trim( sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_PROFILE_TOKEN'] ) ) ) : '';
+                    $profile_api_url   = self::get_profile_api_url();
 
-            if ( ! empty( $claims[ $email_key ] ) ) {
-                $user = get_user_by( 'email', sanitize_email( $claims[ $email_key ] ) );
-                if ( $user ) {
+                    if ( '' !== $raw_profile_token && '' !== $profile_api_url ) {
+                        $verified = $this->verify_rs256_jwt( $raw_profile_token, $profile_api_url . '/.well-known/profile-jwks.json' );
+                        if ( is_wp_error( $verified ) ) {
+                            self::$rest_profile_error = new WP_Error(
+                                'rest_invalid_profile_token',
+                                __( 'Invalid or expired X-Profile-Token.', 'aim-oauth-oidc-sso' ),
+                                array( 'status' => 403 )
+                            );
+                        } else {
+                            $expected_sub = (string) get_user_meta( $user->ID, 'aim_oidc_sub', true );
+                            if ( '' !== $expected_sub && ( empty( $verified['sub'] ) || ! hash_equals( $expected_sub, (string) $verified['sub'] ) ) ) {
+                                self::$rest_profile_error = new WP_Error(
+                                    'rest_invalid_profile_token',
+                                    __( 'X-Profile-Token subject does not match authenticated user.', 'aim-oauth-oidc-sso' ),
+                                    array( 'status' => 403 )
+                                );
+                            } else {
+                                self::$rest_profile_context = $verified;
+                                self::$rest_profile_token   = $raw_profile_token;
+                            }
+                        }
+                    }
+
                     return $user->ID; // Dynamically authenticates user for REST API scope
                 }
             }
@@ -929,6 +1803,10 @@ class AIM_OAuth_OIDC_SSO {
     public function enforce_rest_api_protection( $result ) {
         if ( ! empty( $result ) ) {
             return $result;
+        }
+
+        if ( self::$rest_profile_error instanceof WP_Error ) {
+            return self::$rest_profile_error;
         }
 
         $mode = get_option( 'aim_oauth_rest_protection_mode', 'open' );
